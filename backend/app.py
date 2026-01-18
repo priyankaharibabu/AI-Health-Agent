@@ -3,24 +3,20 @@ from flask_cors import CORS
 import numpy as np
 import joblib
 import os
-import requests
 from dotenv import load_dotenv
+from groq import Groq
 
 # ================= LOAD ENV =================
 load_dotenv()
-HF_API_KEY = os.getenv("HF_API_KEY")
-print("HF KEY LOADED:", bool(HF_API_KEY))
+GROQ_API_KEY = os.getenv("GROQ_API_KEY")
+print("GROQ KEY LOADED:", bool(GROQ_API_KEY))
 
 # ================= INIT APP =================
 app = Flask(__name__)
 CORS(app)
 
-# ================= HUGGING FACE CONFIG =================
-HF_MODEL_URL = "https://api-inference.huggingface.co/models/google/flan-t5-base"
-
-HF_HEADERS = {
-    "Authorization": f"Bearer {HF_API_KEY}"
-}
+# ================= INIT GROQ =================
+client = Groq(api_key=GROQ_API_KEY)
 
 # ================= LOAD ML MODEL =================
 model = joblib.load("model/health_agent_model.pkl")
@@ -30,6 +26,24 @@ scaler = joblib.load("model/health_agent_scaler.pkl")
 tracking_state = {"active": False}
 latest_stats = {}
 latest_health = {}
+
+# ================= GROQ HELPER =================
+def groq_chat(prompt):
+    try:
+        completion = client.chat.completions.create(
+            model="llama-3.1-8b-instant"
+,
+            messages=[
+                {"role": "system", "content": "You are a preventive AI health assistant. Give friendly, simple advice. No medical diagnosis."},
+                {"role": "user", "content": prompt}
+            ],
+            temperature=0.6,
+            max_tokens=200
+        )
+        return completion.choices[0].message.content
+    except Exception as e:
+        print("GROQ ERROR:", e)
+        return "AI assistant is temporarily unavailable."
 
 # ================= TRACKING =================
 @app.route("/start_tracking", methods=["POST"])
@@ -87,45 +101,24 @@ def analyze():
     if not tips:
         tips.append("Maintain your healthy screen habits")
 
-    latest_health = {
-        "burnout_probability": float(burnout),
-        "status": status,
-        "cognitive_load": cognitive,
-        "break_frequency": break_freq,
-        "tips": tips
-    }
-
-    # ================= HF AI EXPLANATION =================
-    try:
-        prompt = f"""
-You are a preventive AI health assistant.
-
+    # ===== GROQ AI EXPLANATION =====
+    prompt = f"""
 Health Status: {status}
 Cognitive Load: {cognitive}
 Break Frequency: {break_freq}
 
 Explain simply and give 2 preventive tips.
 """
+    explanation = groq_chat(prompt)
 
-        response = requests.post(
-            HF_MODEL_URL,
-            headers=HF_HEADERS,
-            json={"inputs": prompt},
-            timeout=30
-        )
-
-        result = response.json()
-
-        if isinstance(result, list):
-            explanation = result[0]["generated_text"].split("tips.")[-1].strip()
-        else:
-            explanation = "AI explanation warming up."
-
-        latest_health["llm_explanation"] = explanation
-
-    except Exception as e:
-        print("HF ERROR:", e)
-        latest_health["llm_explanation"] = "AI explanation unavailable."
+    latest_health = {
+        "burnout_probability": float(burnout),
+        "status": status,
+        "cognitive_load": cognitive,
+        "break_frequency": break_freq,
+        "tips": tips,
+        "llm_explanation": explanation
+    }
 
     return jsonify(latest_health)
 
@@ -138,38 +131,39 @@ def latest_stats_api():
 def health_status_api():
     return jsonify(latest_health)
 
-# ================= CHAT (HF REAL BOT) =================
+# ================= CHAT =================
 @app.route("/chat", methods=["POST"])
 def chat():
     try:
-        msg = request.json.get("message")
+        msg = request.json.get("message", "")
 
-        prompt = f"""
-You are a preventive AI health assistant.
-User question: {msg}
-Answer clearly, friendly, no medical diagnosis.
-"""
-
-        response = requests.post(
-            HF_MODEL_URL,
-            headers=HF_HEADERS,
-            json={"inputs": prompt},
-            timeout=30
+        completion = client.chat.completions.create(
+            model="llama-3.1-8b-instant",
+            messages=[
+                {
+                    "role": "system",
+                    "content": "You are a preventive AI health assistant. Do not give medical diagnosis."
+                },
+                {
+                    "role": "user",
+                    "content": msg
+                }
+            ],
+            max_tokens=512
         )
 
-        result = response.json()
-
-        if isinstance(result, list):
-            reply = result[0]["generated_text"].split("Answer")[-1].strip()
-        else:
-            reply = "AI is warming up, please try again."
-
-        return jsonify({"reply": reply})
+        return jsonify({
+            "reply": completion.choices[0].message.content
+        })
 
     except Exception as e:
-        print("CHAT ERROR:", e)
-        return jsonify({"reply": "AI chat temporarily unavailable."})
+        print("GROQ ERROR:", e)
+        return jsonify({
+            "reply": "AI assistant is temporarily unavailable."
+        })
+
 
 # ================= RUN =================
 if __name__ == "__main__":
+    print("✅ GROQ AI READY (NO WARMUP)")
     app.run(debug=True)
